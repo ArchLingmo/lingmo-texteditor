@@ -18,7 +18,7 @@ find_package(KF6SyntaxHighlighting REQUIRED)
 set(PROJECT_SOURCES
         src/main.cpp
         src/documenthandler.cpp
-        src/highlightmodel.cpp
+        src/linenumberarea.cpp
         src/texteditor.cpp
         qml.qrc
 )

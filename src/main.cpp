@@ -18,20 +18,22 @@
  */
 
 #include <QApplication>
-#include <QQmlApplicationEngine>
-#include <QQuickImageProvider>
-#include <QQmlContext>
+#include <QCommandLineParser>
+#include <QDir>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontInfo>
-#include <QCommandLineParser>
-#include <QMetaObject>
-#include <QTranslator>
-#include <QLocale>
 #include <QIcon>
-#include <QFile>
+#include <QLibraryInfo>
+#include <QLocale>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickImageProvider>
+#include <QStandardPaths>
+#include <QTranslator>
 
 #include "documenthandler.h"
-#include "highlightmodel.h"
+#include "linenumberarea.h"
 #include "texteditor.h"
 
 // Serves "image://icontheme/<name>" from the current icon theme
@@ -79,98 +81,83 @@ static QString monospaceFamily()
     return fixed.family();
 }
 
-QStringList formatUriList(const QStringList &list)
+// The app's .qm for the current locale: XDG data dirs first (so a staged or
+// /usr/local build finds its own), then the install prefix
+static void installTranslations(QApplication &app)
 {
-    QStringList val;
+    const QString name = QLocale().name();
+    QString qm = QStandardPaths::locate(QStandardPaths::GenericDataLocation,
+                                        QStringLiteral("lingmo-texteditor/translations/%1.qm").arg(name));
+    if (qm.isEmpty())
+        qm = QStringLiteral("/usr/share/lingmo-texteditor/translations/%1.qm").arg(name);
 
-    for (const QString &i : list) {
-        QFileInfo path(i);
-        if (path.exists()) {
-            QString absPath = path.absoluteFilePath();
-            if (!val.contains(absPath, Qt::CaseSensitive))
-                val.append(absPath);
-        }
-        else
-            qDebug() << "lingmo-texteditor: " << i << "doesn't exist";
-    }
+    auto *translator = new QTranslator(&app);
+    if (translator->load(qm))
+        QApplication::installTranslator(translator);
+    else
+        delete translator;
 
-    return val;
-}
-
-void openFile(QObject *qmlObj, QString &fileUrl)
-{
-    QVariant val_return;
-    QVariant val_arg(fileUrl);
-    QMetaObject::invokeMethod(qmlObj,
-                            "addPath",
-                            Q_RETURN_ARG(QVariant,val_return),
-                            Q_ARG(QVariant,val_arg));
-}
-
-void newTab(QObject *qmlObj)
-{
-    QVariant val_return;
-    QVariant val_arg;
-    QMetaObject::invokeMethod(qmlObj,
-                            "addTab",
-                            Q_RETURN_ARG(QVariant,val_return));
+    // Qt's own strings (file dialog, text field menus)
+    auto *qt = new QTranslator(&app);
+    if (qt->load(QLocale(), QStringLiteral("qt"), QStringLiteral("_"),
+                 QLibraryInfo::path(QLibraryInfo::TranslationsPath)))
+        QApplication::installTranslator(qt);
+    else
+        delete qt;
 }
 
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
-    app.setOrganizationName("Lingmo");
-    app.setWindowIcon(QIcon::fromTheme("lingmo-texteditor"));
+    app.setOrganizationName(QStringLiteral("Lingmo"));
+    app.setApplicationName(QStringLiteral("lingmo-texteditor"));
+    // Wayland app id: matches the .desktop file (icon and name in the dock)
+    app.setDesktopFileName(QStringLiteral("lingmo-texteditor"));
+    app.setWindowIcon(QIcon::fromTheme(QStringLiteral("lingmo-texteditor")));
 
-    /** 加载翻译 */
-    QLocale locale;
-    QString qmFilePath = QString("%1/%2.qm").arg("/usr/share/lingmo-texteditor/translations/").arg(locale.name());
-    if (QFile::exists(qmFilePath)) {
-        QTranslator *translator = new QTranslator(QApplication::instance());
-        if (translator->load(qmFilePath)) {
-            QApplication::installTranslator(translator);
-        } else {
-            translator->deleteLater();
-        }
-    }
-
-    qmlRegisterType<DocumentHandler>("Lingmo.TextEditor", 1, 0, "DocumentHandler");
-    qmlRegisterType<FileHelper>("Lingmo.TextEditor", 1, 0, "FileHelper");
+    installTranslations(app);
 
     QCommandLineParser parser;
-    parser.setApplicationDescription("A text editor specifically designed for LingmoOS.");
+    parser.setApplicationDescription(QStringLiteral("A text editor specifically designed for Lingmo OS."));
     parser.addHelpOption();
-    parser.setSingleDashWordOptionMode(QCommandLineParser::ParseAsCompactedShortOptions);
-    parser.addPositionalArgument("files", "Files", "[FILE1, FILE2,...]");
-
+    parser.addPositionalArgument(QStringLiteral("files"), QStringLiteral("Files to open"), QStringLiteral("[FILE...]"));
     parser.process(app);
 
-    HighlightModel m;
+    qmlRegisterType<DocumentHandler>("Lingmo.TextEditor", 1, 0, "DocumentHandler");
+    qmlRegisterType<LineNumberArea>("Lingmo.TextEditor", 1, 0, "LineNumberArea");
+
+    FileHelper fileHelper;
 
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("icontheme"), new IconThemeImageProvider);
     engine.rootContext()->setContextProperty(QStringLiteral("monospaceFamily"), monospaceFamily());
+    engine.rootContext()->setContextProperty(QStringLiteral("defaultFontSize"),
+                                             QFontDatabase::systemFont(QFontDatabase::FixedFont).pointSizeF() > 0
+                                                 ? QFontDatabase::systemFont(QFontDatabase::FixedFont).pointSizeF()
+                                                 : 11.0);
+    engine.rootContext()->setContextProperty(QStringLiteral("fileHelper"), &fileHelper);
+    engine.rootContext()->setContextProperty(QStringLiteral("availableEncodings"),
+                                             DocumentHandler::availableEncodings());
+
     const QUrl url(QStringLiteral("qrc:/qml/main.qml"));
-    QObject::connect(&engine, &QQmlApplicationEngine::objectCreated,
-                     &app, [url](QObject *obj, const QUrl &objUrl) {
-        if (!obj && url == objUrl)
-            QCoreApplication::exit(-1);
-    }, Qt::QueuedConnection);
-
+    QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed,
+                     &app, []() { QCoreApplication::exit(-1); }, Qt::QueuedConnection);
     engine.load(url);
-
     if (engine.rootObjects().isEmpty())
         return -1;
 
-    QObject *root = engine.rootObjects().first();
-
-    QStringList fileList = formatUriList(parser.positionalArguments());
-    if (!fileList.isEmpty()) {
-        for (QString &i : fileList)
-            openFile(root, i);
+    // Files from the command line ("Open with" from the file manager). A path
+    // that doesn't exist yet opens an empty document saved to it.
+    QStringList files;
+    for (const QString &arg : parser.positionalArguments()) {
+        const QUrl asUrl(arg);
+        const QString path = asUrl.isLocalFile() ? asUrl.toLocalFile() : arg;
+        const QString absolute = QFileInfo(path).absoluteFilePath();
+        if (!files.contains(absolute))
+            files << absolute;
     }
-    else
-        newTab(root);
+    QMetaObject::invokeMethod(engine.rootObjects().first(), "openFiles",
+                              Q_ARG(QVariant, QVariant(files)));
 
     return app.exec();
 }
